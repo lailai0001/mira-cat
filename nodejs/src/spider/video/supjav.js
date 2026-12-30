@@ -722,13 +722,13 @@ async function pickCandidate(rows, wantLabel) {
   // 旧版 VIP 行不探活直回、有的能播；回空/报错是必死）。不是假线路，是真 m3u8。
   return cand[0];
 }
-async function sniffM3u8(reqIn, pageUrl) {
+async function sniffM3u8(reqIn, pageUrl, timeoutMs) {
   try {
     const server = reqIn?.server;
     if (!server || typeof server.messageToDart !== 'function') return null;
     const res = await server.messageToDart({
       action: 'sniff',
-      opt: { url: pageUrl, timeout: 12000, rule: '(\\.m3u8|helvid\\.com/m/)' },
+      opt: { url: pageUrl, timeout: timeoutMs || 12000, rule: '(\\.m3u8|helvid\\.com/m/)' },
     });
     if (res && res.url && /^https?:\/\//.test(res.url)) return res;
   } catch (e) { /* ignore */ }
@@ -752,11 +752,30 @@ async function crossPlay(reqIn, durl) {
     } catch (e) {}
     return '';
   }));
-  const embed = results.find(Boolean);
-  if (!embed) return null;
-  const sn = await sniffM3u8(reqIn, embed).catch(() => null);
-  if (sn && sn.url) return sn.url;
-  return { embed };
+  const embeds = [...new Set(results.filter(Boolean))];
+  if (!embeds.length) return null;
+  // 2026-12-30 ADN-810：旧版 20 腿只取第一个嵌页手机嗅探，嗅不到就把
+  // 嵌页 parse:1 丢给播放器转圈，其余嵌页全浪费。改：全部嵌页并行用
+  // 站内已证的 resolveUpload18（直连+dfetch 并行取页、跟 iframe 抠
+  // m3u8）解析，先出真 m3u8 者胜；全灭再逐个嗅探前 3 个嵌页（8 秒/个）；
+  // 还不行才回第一个嵌页给播放器嗅探兜底。
+  const extracted = await new Promise((resolve) => {
+    let done = false, left = Math.min(embeds.length, 8);
+    if (!left) { resolve(''); return; }
+    for (const e of embeds.slice(0, 8)) {
+      resolveUpload18(e).then((x) => {
+        if (done) return;
+        if (x) { done = true; resolve(x); }
+        else if (--left <= 0) { done = true; resolve(''); }
+      }).catch(() => { if (!done && --left <= 0) { done = true; resolve(''); } });
+    }
+  });
+  if (extracted) return extracted;
+  for (const e of embeds.slice(0, 3)) {
+    const sn = await sniffM3u8(reqIn, e, 8000).catch(() => null);
+    if (sn && sn.url) return sn.url;
+  }
+  return { embed: embeds[0] };
 }
 async function play(reqIn) {
   const body = reqIn?.body || {};
