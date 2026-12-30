@@ -582,6 +582,7 @@ async function resolveDetail(durl) {
     if (lines.length) break;
   }
   if (!lines.length && firstHls) lines.push.apply(lines, firstHls);
+  if (!lines.length && embeds.length) lines.push(['HLS', shellId(embeds[0].family, embeds[0].url, 0, durl)]);
   const out = { title, pic, lines };
   if (lines.length) mintCache.set(durl, { ts: Date.now(), out });
   return out;
@@ -676,7 +677,7 @@ export default function createSpider() {
             // 直交档位地址，不走本机代理（代理改写分片相对地址易断）
             return subAttach({ parse: 0, url, header }, subsP);
           }
-          return { parse: 0, url: '', header: { 'User-Agent': UA } };
+          return subAttach({ parse: 1, jx: 0, url: embedUrl, header: { 'User-Agent': UA, Referer: SITE + '/' } }, subsP);
         }
         return { parse: 0, url: '', header: { 'User-Agent': UA } };
       });
