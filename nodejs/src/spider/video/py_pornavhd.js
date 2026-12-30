@@ -41,6 +41,7 @@ function proxyUrl(reqIn, path, targetUrl, referer) {
   } catch (e) { return ''; }
 }
 function rewritePhM3u8(raw, playlistUrl, selfBase, referer) {
+  const isMaster = String(raw).indexOf('#EXT-X-STREAM-INF') >= 0;
   const lines = String(raw).split(/\r?\n/);
   const out = lines.map((line) => {
     const s = line.trim();
@@ -53,7 +54,7 @@ function rewritePhM3u8(raw, playlistUrl, selfBase, referer) {
       }
       return line;
     }
-    try { const abs = new URL(s, playlistUrl).toString(); return selfBase + '/proxy/' + b64url(abs) + '/' + b64url(referer || '-') + '.ts'; } catch (e) { return line; }
+    try { const abs = new URL(s, playlistUrl).toString(); if (isMaster || /\.m3u8(\?|$)/i.test(abs)) return selfBase + '/proxy/m3u8?u=' + b64url(abs) + '&r=' + b64url(referer || ''); return selfBase + '/proxy/' + b64url(abs) + '/' + b64url(referer || '-') + '.ts'; } catch (e) { return line; }
   });
   return out.join('\n');
 }
@@ -279,10 +280,11 @@ const mintCache = new Map();
 // ---- 嵌页收集：详情页 iframe 四家族（大小写标签都要认），广告 iframe 跳过 ----
 function collectEmbeds(html) {
   const out = [];
-  const re = /<iframe[^>]*?\bsrc\s*=\s*"([^"]+)"/gi;
+  const re = /<iframe[^>]*?\b(?:src|data-src|data-lazy-src)\s*=\s*["']([^"']+)["']/gi;
   let m;
   while ((m = re.exec(html)) !== null) {
-    const u = m[1];
+    let u = m[1].replace(/\\\//g, '/').replace(/&amp;/g, '&');
+    if (u.indexOf('//') === 0) u = 'https:' + u;
     if (/whitetrafsa|nettrck/i.test(u)) continue;
     if (/playerrecord\.cfd\/e\/[A-Za-z0-9]+/i.test(u)) out.push({ family: 'playerrecord', url: u });
     else if (/recordplay\.biz\/e\/[A-Za-z0-9]+/i.test(u)) out.push({ family: 'recordplay', url: u });
@@ -359,12 +361,14 @@ async function resolveRecordplay(embedUrl) {
   // 取主单即 403，只能转圈。直连失败宁可无线路，不回毒令牌。
   let html = '';
   try { html = await fetchOnce(embedUrl, SITE + '/'); } catch (e) { html = ''; }
-  if (!html || html.indexOf("split('|')") < 0) return null;
+  PA_STAGE = 'rpHtml:' + (html ? html.length : 0);
+  if (!html || html.indexOf("split('|')") < 0) { PA_STAGE += html && /just a moment|attention required/i.test(html.slice(0,2000)) ? '/cf' : '/nopack'; return null; }
   const un = unpackPacker(html);
   const lm = un.match(/var links=(\{[\s\S]*?\});/);
-  if (!lm) return null;
+  if (!lm) { PA_STAGE += '/nolinks'; return null; }
   let links = null;
-  try { links = JSON.parse(lm[1]); } catch (e) { return null; }
+  try { links = JSON.parse(lm[1]); } catch (e) { PA_STAGE += '/badlinks'; return null; }
+  PA_STAGE += '/keys:' + Object.keys(links).join('+');
   // 2026-12-11：hls2（真 .m3u8，premilkyway）优先；hls3 是 .txt 主单，其宿主
   // strategicplanning.sbs 根路径即 404、主单取不到，旧顺序把它当 firstMaster
   // 交给播放器只会转圈。hls4 有则其后。
@@ -550,6 +554,7 @@ function shellId(family, embedUrl, h, durl) {
 }
 
 let PA_DIAG='';
+let PA_STAGE='';
 async function resolveDetail(durl) {
   const hit = mintCache.get(durl);
   if (hit && Date.now() - hit.ts < 120000) return hit.out;
@@ -565,7 +570,7 @@ async function resolveDetail(durl) {
   for (const emb of embeds) {
     let res = null;
     try { res = await resolveEmbed(emb, durl); } catch (e) { res = null; }
-    PA_DIAG += ' res:' + (res ? res.family + '/' + (res.vars||[]).length : 'null');
+    PA_DIAG += ' res:' + (res ? res.family + '/' + (res.vars||[]).length : 'null') + (PA_STAGE ? ' ' + PA_STAGE : ''); PA_STAGE='';
     if (!res) continue;
     const tiers = pickTiers(res.vars);
     if (!tiers.length) continue;
@@ -673,8 +678,14 @@ export default function createSpider() {
               const pick = vars.find((v) => v.h === wantH) || vars.find((v) => v.h <= wantH) || vars[0];
               if (pick) url = pick.url;
             }
-            // 2026-12-11：HLS 走本机 /proxy（5LXTV 已验模式），建不出地址时回直链。
-            // 直交档位地址，不走本机代理（代理改写分片相对地址易断）
+            // 2026-12-30：recordplay/wishfast 主单令牌绑手机出口、播放器直取
+            // premilkyway 等分片宿主常被丢弃（真机出 HLS 线仍转圈）。改走本机
+            // /proxy：蜘蛛同出口取播单/变体/分片并改写（蘑菇视频已验模式），
+            // master 变体行走 /proxy/m3u8 不再误写 .ts。建不出代理地址回直链。
+            if ((family === 'recordplay' || family === 'wishfast') && !res.mp4 && /^https?:\/\//i.test(url)) {
+              const proxied = proxyUrl(reqIn, '/proxy/m3u8', url, embedUrl);
+              if (proxied) url = proxied;
+            }
             return subAttach({ parse: 0, url, header }, subsP);
           }
           return subAttach({ parse: 1, jx: 0, url: embedUrl, header: { 'User-Agent': UA, Referer: SITE + '/' } }, subsP);
