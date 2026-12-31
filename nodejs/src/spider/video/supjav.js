@@ -340,9 +340,8 @@ async function detail(reqIn) {
         const playUrl = ep.slice(ep.indexOf('$') + 1);
         if (!/\/play\//.test(playUrl)) return [];
         const playPage = await fetchPlayPage(playUrl, durl);
-        const im = playPage.match(/<iframe[^>]+src="([^"]+)"/i);
-        if (!im) { if (SJ_DIAG.play === 'NO_CODE') SJ_DIAG.play = 'NO_IFRAME_len' + playPage.length; return []; }
-        const embedUrl = im[1].startsWith('//') ? 'https:' + im[1] : im[1];
+        const embedUrl = iframeSrcs(playPage, playUrl)[0] || '';
+        if (!embedUrl) { if (SJ_DIAG.play === 'NO_CODE') SJ_DIAG.play = 'NO_IFRAME_len' + playPage.length; return []; }
         if (SJ_DIAG.play === 'NO_CODE') SJ_DIAG.play = sjHost(embedUrl);
         // 2026-12-17: u18 登录腿与直取腿并行（旧版详情只直取，嵌页被拦的片
         // 详情只剩 VIP 行、点播再串行等 u18 60 秒转圈）。任一腿出档位即用。
@@ -425,21 +424,62 @@ async function detail(reqIn) {
 // 包装页无 PLAYER_CONFIG，必须跟进 iframe 帧页再抽（njav 同款、真机已证）。
 // helvid 配方照 njav 真机版：取 master 与播放头只带 iPhone UA、不带 Referer。
 function extractM3u8(html) {
-  const m = String(html || '').match(/window\.PLAYER_CONFIG\s*=\s*(\{.*?\});/s);
+  const text = String(html || '');
+  const m = text.match(/window\.PLAYER_CONFIG\s*=\s*(\{.*?\});/s);
   if (m) {
     try {
       const cfg = JSON.parse(m[1]);
       const url = t(cfg.m3u8).replace(/\\\//g, '/');
-      if (/^https?:\/\/[^/]*helvid\.com\/m\//.test(url)) return url;
       if (/^https?:\/\//.test(url) && url.includes('.m3u8')) return url;
     } catch (e) { /* ignore */ }
   }
-  const gm = String(html || '').match(/"m3u8"\s*:\s*"([^"]+)"/) || String(html || '').match(/file\s*:\s*"([^"]+\.m3u8[^"]*)"/) || String(html || '').match(/(https?:\\?\/\\?\/[^\s"']+\.m3u8[^\s"']*)/);
-  if (gm) {
-    const gu = gm[1].replace(/\\\//g, '/').replace(/&amp;/g, '&');
-    if (/^https?:\/\//.test(gu)) return gu;
+  // 2026-12-31 站内深挖（照 njav 同日帧页修法）：file/src 单双引号、
+  // 'm3u8' 单引号键、转义斜杠都认，旧版只认双引号 file: 与 "m3u8":。
+  const pats = [
+    /"m3u8"\s*:\s*"([^"]+)"/,
+    /'m3u8'\s*:\s*'([^']+)'/,
+    /\bfile\s*:\s*"([^"]+\.m3u8[^"]*)"/,
+    /\bfile\s*:\s*'([^']+\.m3u8[^']*)'/,
+    /\bsrc\s*:\s*"([^"]+\.m3u8[^"]*)"/,
+    /\bsrc\s*:\s*'([^']+\.m3u8[^']*)'/,
+    /(https?:\\?\/\\?\/[^\s"'<>]+\.m3u8[^\s"'<>]*)/,
+  ];
+  for (const re of pats) {
+    const gm = text.match(re);
+    if (gm && gm[1]) {
+      const gu = gm[1].replace(/\\\//g, '/').replace(/&amp;/g, '&').replace(/\\u0026/g, '&');
+      if (/^https?:\/\//.test(gu)) return gu;
+    }
   }
   return '';
+}
+// eval packer 解包（帧页把播放地址藏打包脚本时用），解不出回空串。
+function unpackEval(html) {
+  try {
+    const m = String(html || '').match(/eval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*d\s*\)[\s\S]+?\}\s*\(\s*'([\s\S]+?)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'([\s\S]+?)'[\s\S]+?\)/);
+    if (!m) return '';
+    let p = m[1]; const a = parseInt(m[2], 10), c = parseInt(m[3], 10), k = m[4].split('|');
+    const enc = (n) => (n < a ? '' : enc(Math.floor(n / a))) + ((n = n % a) > 35 ? String.fromCharCode(n + 29) : n.toString(36));
+    for (let i = c - 1; i >= 0; i--) { const key = enc(i); if (k[i]) p = p.split(new RegExp('\\b' + key + '\\b', 'g')).join(k[i]); }
+    return p;
+  } catch (e) { return ''; }
+}
+function extractDeep(html) {
+  return extractM3u8(html) || extractM3u8(unpackEval(html));
+}
+// 页面里全部 iframe 地址（data-src/单引号/协议相对都认，广告帧除外）。
+function iframeSrcs(html, baseUrl) {
+  const out = [];
+  const re = /<iframe[^>]+(?:data-src|data-lazy-src|src)=["']([^"']+)["']/gi;
+  let m;
+  while ((m = re.exec(String(html || ''))) !== null) {
+    let u = m[1].replace(/&amp;/g, '&');
+    if (/adtng|doubleclick|googlesyndication/i.test(u)) continue;
+    if (u.startsWith('//')) u = 'https:' + u;
+    else if (u.startsWith('/')) { try { u = new URL(u, baseUrl).toString(); } catch (e) { continue; } }
+    if (/^https?:\/\//.test(u) && !out.includes(u)) out.push(u);
+  }
+  return out;
 }
 let LAST_PLAY_PAGE = '';
 // 2026-12-17 实测四部：嵌页主机按片固定，VENX-389/START-678 是
@@ -450,7 +490,7 @@ function embedVariants(embedUrl) {
   const out = [embedUrl];
   const m = String(embedUrl || '').match(/\/play\/index\/([^/?#]+)/);
   if (m) {
-    for (const h of ['https://upload18.org', 'https://playrandom.click', 'https://playfree.sbs']) {
+    for (const h of ['https://upload18.org', 'https://playrandom.click', 'https://playfree.sbs', 'https://playfree.cyou']) {
       const u = h + '/play/index/' + m[1];
       if (!out.includes(u)) out.push(u);
     }
@@ -460,27 +500,25 @@ function embedVariants(embedUrl) {
 async function resolveUpload18(embedUrl) {
   SJ_DIAG.dirArr = [];
   const one = async (variant) => {
-    let pageUrl = variant;
-    let html = await fastGet(pageUrl, SITE + '/');
-    let found = extractM3u8(html);
-    if (!html) SJ_DIAG.dirArr.push(sjHost(variant) + ':NO_HTML');
-    for (let hop = 0; hop < 3 && !found; hop++) {
-      const im = String(html || '').match(/<iframe[^>]+src=["']([^"']+)["']/i);
-      if (!im) break;
-      let frameUrl = im[1].replace(/&amp;/g, '&');
-      if (frameUrl.startsWith('//')) frameUrl = 'https:' + frameUrl;
-      else if (frameUrl.startsWith('/')) {
-        try { frameUrl = new URL(frameUrl, pageUrl).toString(); } catch (e) { break; }
-      }
-      if (!/^https?:\/\//.test(frameUrl)) break;
-      const frame = await fastGet(frameUrl, pageUrl);
-      if (!frame) break;
-      html = frame;
-      pageUrl = frameUrl;
-      found = extractM3u8(html);
+    // 2026-12-31：跟进全部嵌套 iframe（旧版只跟第一个、只认 src 双引号），
+    // 每页先 extractDeep（打包脚本也解），队列 BFS 最多 6 页。
+    const queue = [variant];
+    const seen = new Set();
+    let found = '';
+    let anyHtml = false;
+    while (queue.length && seen.size < 6 && !found) {
+      const pageUrl = queue.shift();
+      if (seen.has(pageUrl)) continue;
+      seen.add(pageUrl);
+      const html = await fastGet(pageUrl, pageUrl === variant ? SITE + '/' : variant);
+      if (!html) continue;
+      anyHtml = true;
+      found = extractDeep(html);
+      if (found) { LAST_PLAY_PAGE = pageUrl; break; }
+      for (const f of iframeSrcs(html, pageUrl)) if (!seen.has(f)) queue.push(f);
     }
-    if (found) { LAST_PLAY_PAGE = pageUrl; SJ_DIAG.dirArr.push(sjHost(variant) + ':M3U8@' + sjHost(found)); }
-    else if (html) SJ_DIAG.dirArr.push(sjHost(variant) + ':NO_M3U8');
+    if (found) SJ_DIAG.dirArr.push(sjHost(variant) + ':M3U8@' + sjHost(found));
+    else SJ_DIAG.dirArr.push(sjHost(variant) + (anyHtml ? ':NO_M3U8' : ':NO_HTML'));
     return found || '';
   };
   // 三修：二修 Promise.all 等最慢主机（每主机逐跳 5 秒），改先出 m3u8 者胜。
@@ -716,11 +754,11 @@ async function pickCandidate(rows, wantLabel) {
     return hOf(b.name) - hOf(a.name);
   });
   const states = await Promise.all(cand.slice(0, 6).map((r) => probeCandidate(r.url).catch(() => 'unknown')));
-  for (let i = 0; i < states.length; i++) if (states[i] === 'ok') return cand[i];
-  for (let i = 0; i < states.length; i++) if (states[i] !== 'dead') return cand[i];
+  for (let i = 0; i < states.length; i++) if (states[i] === 'ok') return Object.assign({}, cand[i], { state: 'ok' });
+  for (let i = 0; i < states.length; i++) if (states[i] !== 'dead') return Object.assign({}, cand[i], { state: states[i] });
   // 三修：全确诊死也回最高档真实行让播放器试（探活出口/UA 与播放器不同，
   // 旧版 VIP 行不探活直回、有的能播；回空/报错是必死）。不是假线路，是真 m3u8。
-  return cand[0];
+  return Object.assign({}, cand[0], { state: 'dead' });
 }
 async function sniffM3u8(reqIn, pageUrl, timeoutMs) {
   try {
@@ -735,48 +773,6 @@ async function sniffM3u8(reqIn, pageUrl, timeoutMs) {
   return null;
 }
 
-async function crossPlay(reqIn, durl) {
-  let title = (typeof subNameCache !== 'undefined' && subNameCache.get(durl)) || '';
-  if (!/[A-Z]{2,10}-\d{2,8}/i.test(title)) { try { const dh = await getHtml(durl); const og = dh.match(/og:title" content="([^"]+)"/); if (og) title = og[1]; } catch (e) {} }
-  const m = String(title).match(/[A-Z]{2,10}-\d{2,8}/i);
-  if (!m) return null;
-  const code = m[0].toLowerCase();
-  const details = ['https://javct.net/v/' + code, 'https://javct.net/v/' + code + '-rm', 'https://javplayer.org/v/' + code, 'https://pubjav.com/play/' + code];
-  const jobs = [];
-  for (const du of details) for (const line of ['F4', 'FL', 'SW', 'DD', 'ST']) jobs.push([du, line]);
-  const results = await Promise.all(jobs.map(async ([du, line]) => {
-    try {
-      const r = await req.get('https://f4-sess-acme-a76e1.vercel.app/api/sess?u=' + encodeURIComponent(du) + '&line=' + line, { headers: { 'User-Agent': UA, 'Accept': 'application/json' }, timeout: 8000, responseType: 'text', transformResponse: [(d) => d], validateStatus: () => true });
-      const j = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
-      if (j && j.ok && j.embed) return j.embed;
-    } catch (e) {}
-    return '';
-  }));
-  const embeds = [...new Set(results.filter(Boolean))];
-  if (!embeds.length) return null;
-  // 2026-12-30 ADN-810：旧版 20 腿只取第一个嵌页手机嗅探，嗅不到就把
-  // 嵌页 parse:1 丢给播放器转圈，其余嵌页全浪费。改：全部嵌页并行用
-  // 站内已证的 resolveUpload18（直连+dfetch 并行取页、跟 iframe 抠
-  // m3u8）解析，先出真 m3u8 者胜；全灭再逐个嗅探前 3 个嵌页（8 秒/个）；
-  // 还不行才回第一个嵌页给播放器嗅探兜底。
-  const extracted = await new Promise((resolve) => {
-    let done = false, left = Math.min(embeds.length, 8);
-    if (!left) { resolve(''); return; }
-    for (const e of embeds.slice(0, 8)) {
-      resolveUpload18(e).then((x) => {
-        if (done) return;
-        if (x) { done = true; resolve(x); }
-        else if (--left <= 0) { done = true; resolve(''); }
-      }).catch(() => { if (!done && --left <= 0) { done = true; resolve(''); } });
-    }
-  });
-  if (extracted) return extracted;
-  for (const e of embeds.slice(0, 3)) {
-    const sn = await sniffM3u8(reqIn, e, 8000).catch(() => null);
-    if (sn && sn.url) return sn.url;
-  }
-  return { embed: embeds[0] };
-}
 async function play(reqIn) {
   const body = reqIn?.body || {};
   let id = subNormKey(String(body.id || ''));
@@ -802,56 +798,57 @@ async function play(reqIn) {
     const purl = proxyM3u8Url(reqIn, id, SITE + '/');
     return subAttach({ parse: 0, url: purl || id, header: headers }, subsP);
   }
-  // 2026-12-29 用户批准 supjav 跨源：跨源优先，站内兜底
+  // 2026-12-31：跨源已于 12-30 被用户撤销，删跨源优先（旧版跨源回嵌页就
+  // parse:1 返回、站内链根本跑不到，ADN-810 因此一直转圈）。只走站内。
   try {
-    const cx0 = await crossPlay(reqIn, durl).catch(() => null);
-    if (cx0 && typeof cx0 === 'string') { const px = proxyM3u8Url(reqIn, cx0, SITE + '/'); return subAttach({ parse: 0, url: px || cx0, header: headers }, subsP); }
-    if (cx0 && cx0.embed) return subAttach({ parse: 1, jx: 0, url: cx0.embed, header: { 'User-Agent': UA, 'Referer': 'https://javct.net/' } }, subsP);
-  } catch (e) {}
-  try {
-    let embedUrl = '';
-    if (/\/play\/\d+\//.test(id)) {
-      const playPage = await fetchPlayPage(id, durl);
-      const im = playPage.match(/<iframe[^>]+src="([^"]+)"/i);
-      if (im) embedUrl = im[1].startsWith('//') ? 'https:' + im[1] : im[1];
+    // 全部服务器按钮都试（旧版只试第一个 data-link，第一台死就全灭）。
+    const playUrls = [];
+    if (/\/play\/\d+\//.test(id)) playUrls.push(id);
+    const dh = await getHtml(durl).catch(() => '');
+    const dlRe = /data-link="(https?:\/\/supjav\.(?:xxx|com)\/play\/[^"]+)"/g;
+    let dm2;
+    while ((dm2 = dlRe.exec(dh || '')) !== null) if (!playUrls.includes(dm2[1])) playUrls.push(dm2[1]);
+    const embeds = [];
+    for (const pu of playUrls.slice(0, 4)) {
+      const playPage = await fetchPlayPage(pu, durl);
+      for (const e of iframeSrcs(playPage, pu)) if (!embeds.includes(e)) embeds.push(e);
     }
-    if (!embedUrl) {
-      const dh = await getHtml(durl);
-      const dm = dh.match(/data-link="(https?:\/\/supjav\.(?:xxx|com)\/play\/[^"]+)"/);
-      if (dm) {
-        const playPage = await fetchPlayPage(dm[1], durl);
-        const im = playPage.match(/<iframe[^>]+src="([^"]+)"/i);
-        if (im) embedUrl = im[1].startsWith('//') ? 'https:' + im[1] : im[1];
-      }
-    }
-    if (embedUrl) {
-      // 2026-12-17: u18 登录腿与直取腿并行竞速（旧版串行先等 u18 60 秒、
-      // 回行不探活直回 st[0]，登录失效就是整条转圈）。两腿候选合并探活，
-      // 验通的走本地代理回；点中档位优先，死档自动落下一档。
-      let rows = await raceRows([
+    let bestPick = null;
+    for (const embedUrl of embeds.slice(0, 4)) {
+      // u18 登录腿与直取腿并行，候选合并探活；12 秒封顶（旧版 20 秒再叠
+      // 嗅探 36 秒，App 早超时）。探活验通才算数，死行不堵嗅探。
+      const rows = await raceRows([
         u18Rows(embedUrl).catch(() => []),
         resolveUpload18(embedUrl).then(async (m3u8) => m3u8 ? rowsOfMaster(m3u8, embedUrl) : []).catch(() => []),
-      ], 20000);
-      if (storedUrl) rows.push({ name: wantLabel || 'Upload18', url: storedUrl });
-      let pick = await pickCandidate(rows, wantLabel);
-      if (!pick) {
-        // 2026-12-18 八修：签名帧页对机房出口全 403（诊断坐实：登录 200、
-        // 帧三主机 NO_HTML、tiers:0），真浏览器中转又超时。改手机侧嗅探：
-        // WebView 真浏览器打开嵌页过 CF，嗅到 helvid m3u8 再解析真实档位
-        // 行回播放器——回的仍是真实线路，不是网页行。逐个嵌页主机试。
-        for (const variant of embedVariants(embedUrl)) {
-          const sn = await sniffM3u8(reqIn, variant).catch(() => null);
-          if (!sn || !sn.url) continue;
-          const srows = await rowsOfMaster(sn.url, variant).catch(() => []);
-          pick = await pickCandidate(srows.length ? srows : [{ name: wantLabel || 'VIP1', url: sn.url }], wantLabel);
-          if (pick) break;
-        }
-      }
-      if (pick) {
+      ], 12000);
+      const pick = await pickCandidate(rows, wantLabel);
+      if (pick && pick.state === 'ok') {
         const purl = proxyM3u8Url(reqIn, pick.url, embedUrl);
         return subAttach({ parse: 0, url: purl || pick.url, header: headers }, subsP);
       }
-      return { parse: 0, url: '', message: '未解析到真实线路' };
+      if (pick && !bestPick) bestPick = pick;
+    }
+    // 服务端两腿全灭/全死（签名帧对机房出口 403）：手机嗅探站内嵌页，
+    // upload18 包装页优先（它才铸签名帧，直嵌 playrandom 是 403 页），
+    // 每家 10 秒。旧版 storedUrl 死行在手就直接回、嗅探永远跑不到。
+    const sniffTargets = [];
+    for (const e of embeds) {
+      const vars = embedVariants(e).sort((a, b) => (b.includes('upload18.org') ? 1 : 0) - (a.includes('upload18.org') ? 1 : 0));
+      for (const v of vars) if (!sniffTargets.includes(v)) sniffTargets.push(v);
+    }
+    for (const variant of sniffTargets.slice(0, 3)) {
+      const sn = await sniffM3u8(reqIn, variant, 10000).catch(() => null);
+      if (!sn || !sn.url) continue;
+      const srows = await rowsOfMaster(sn.url, variant).catch(() => []);
+      const pick = await pickCandidate(srows.length ? srows : [{ name: wantLabel || 'VIP1', url: sn.url }], wantLabel);
+      if (pick) {
+        const purl = proxyM3u8Url(reqIn, pick.url, variant);
+        return subAttach({ parse: 0, url: purl || pick.url, header: headers }, subsP);
+      }
+    }
+    if (bestPick) {
+      const purl = proxyM3u8Url(reqIn, bestPick.url, SITE + '/');
+      return subAttach({ parse: 0, url: purl || bestPick.url, header: headers }, subsP);
     }
     if (storedUrl) {
       const purl = proxyM3u8Url(reqIn, storedUrl, SITE + '/');
@@ -1332,41 +1329,6 @@ export default function createSpider() {
     },
   };
 }
-// 跨源 MissAV（参考已修好源）：按番号取 missav.fans 详情 packed 解档位，走 Vercel/Worker 中转
-async function crossMissAV(code) {
-  try {
-    code = String(code || '').toLowerCase();
-    if (!/^[a-z]{2,}-?\d/.test(code)) return [];
-    let html = '';
-    for (const u of ['https://missav.fans/cn/' + code, 'https://missav-fetch.li768435813.workers.dev/?u=' + encodeURIComponent('https://missav.fans/cn/' + code)]) {
-      try { const r = await req.get(u, { headers: { 'User-Agent': UA }, timeout: 20000, responseType: 'text', transformResponse: [(d) => d], validateStatus: () => true }); const t = String(r.data || ''); if (t.length > 5000 && t.indexOf('Just a moment') < 0) { html = t; break; } } catch (e) {}
-    }
-    if (!html) return [];
-    const m = html.match(/eval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*d\s*\)[\s\S]+?\}\s*\(\s*'([\s\S]+?)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'([\s\S]+?)'[\s\S]+?\)/);
-    if (!m) return [];
-    let p = m[1]; const a = parseInt(m[2], 10), c = parseInt(m[3], 10), k = m[4].split('|');
-    const enc = (n) => (n < a ? '' : enc(Math.floor(n / a))) + ((n = n % a) > 35 ? String.fromCharCode(n + 29) : n.toString(36));
-    for (let i = c - 1; i >= 0; i--) { const key = enc(i); if (k[i]) p = p.split(new RegExp('\\b' + key + '\\b', 'g')).join(k[i]); }
-    const urls = p.match(/https?:\/\/[^\s'"<>]+\.m3u8/g) || [];
-    const sizeMap = { '1920x1080': '1080p', '1280x720': '720p', '842x480': '480p', '640x360': '360p' };
-    const seen = {}, out = [];
-    for (const u of urls) {
-      const mm = u.match(/\/(1080p|720p|480p|360p|1920x1080|1280x720|842x480|640x360)\/video\.m3u8$/);
-      if (!mm) continue;
-      const res = sizeMap[mm[1]] || mm[1];
-      if (seen[res]) continue; seen[res] = true;
-      let pu = u;
-      if (/c\.surrit\.com/.test(u)) pu = 'https://missav-cover-vercel-acme-a76e1.vercel.app/api/m3u8?u=' + encodeURIComponent(u) + '&r=' + encodeURIComponent('https://missav.live/');
-      else if (/c-surrit\.mrstcdn\.store/.test(u)) pu = 'https://missav-cover-vercel-acme-a76e1.vercel.app/api/m3u8?u=' + encodeURIComponent(u) + '&r=' + encodeURIComponent('https://missav.fans/');
-      else pu = 'https://missav-hls.li768435813.workers.dev/m3u8?u=' + encodeURIComponent(u);
-      out.push({ label: res.toUpperCase(), url: pu });
-    }
-    const order = { '1080P': 0, '720P': 1, '480P': 2, '360P': 3 };
-    out.sort((x, y) => (order[x.label] || 9) - (order[y.label] || 9));
-    return out.filter((e) => e.label === '1080P' || e.label === '720P').length ? out.filter((e) => e.label === '1080P' || e.label === '720P') : out;
-  } catch (e) { return []; }
-}
-function codeOf(s) { const m = String(s || '').toLowerCase().match(/([a-z]{2,})-?(\d{3,})/); return m ? m[1] + '-' + m[2] : ''; }
 async function streamsFromFrame(frameUrl, referer, cookie) {
   // 四修：旧版三主机串行各 12 秒，超过 raceRows 14 秒截止，u18 腿永远来不及出行。
   // 改三主机并行、先出档位者胜；每主机直连+dfetch 并行（fastGet 内容验收）。
@@ -1383,10 +1345,22 @@ async function streamsFromFrame(frameUrl, referer, cookie) {
 }
 async function streamsFromFrameOne(frameUrl, referer, cookie) {
   try {
-    const html = await fastGet(frameUrl, referer || 'https://upload18.org/', cookie);
-    const m = html.match(/"m3u8"\s*:\s*"([^"]+)"/) || html.match(/(https?:\\?\/\\?\/[^\s"'<>]+\.m3u8[^\s"'<>]*)/);
-    if (!m) { SJ_DIAG.frameArr.push(sjHost(frameUrl) + ':' + (html ? 'NO_M3U8' : 'NO_HTML')); return []; }
-    const master = m[1].replace(/\\\//g, '/').replace(/&amp;/g, '&');
+    // 2026-12-31：深挖嵌套 iframe + 打包脚本（旧版只抠一页 "m3u8":）。
+    const queue = [frameUrl];
+    const seen = new Set();
+    let master = '';
+    let anyHtml = false;
+    while (queue.length && seen.size < 4 && !master) {
+      const cur = queue.shift();
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      const html = await fastGet(cur, referer || 'https://upload18.org/', cookie);
+      if (!html) continue;
+      anyHtml = true;
+      master = extractDeep(html);
+      if (!master) for (const f of iframeSrcs(html, cur)) if (!seen.has(f)) queue.push(f);
+    }
+    if (!master) { SJ_DIAG.frameArr.push(sjHost(frameUrl) + (anyHtml ? ':NO_M3U8' : ':NO_HTML')); return []; }
     const mt = await getMasterText(master);
     const out = []; const lines = mt.split('\n');
     for (let i = 0; i < lines.length; i++) {
