@@ -153,7 +153,7 @@ async function abyssLines(playerUrl) {
     const j = JSON.parse(typeof r === 'string' ? r : String((r && r.data) || ''));
     if (!j || !j.ok || !Array.isArray(j.sources) || !j.sources.length) return [];
     const tiers = j.sources.slice().sort((a, b) => (b.res_id || 0) - (a.res_id || 0));
-    const hi = tiers.filter((s) => parseInt(s.label, 10) >= 720);
+    const hi = tiers.filter((s) => s.label === 'Origin' || parseInt(s.label, 10) >= 720);
     const use = hi.length ? hi : tiers.slice(0, 1);
     return use.map((s) => [s.label, 'https://f4-sess-acme-a76e1.vercel.app/api/dfetch?mode=abyss&res=' + encodeURIComponent(s.label) + '&u=' + encodeURIComponent(playerUrl)]);
   } catch (e) { return []; }
