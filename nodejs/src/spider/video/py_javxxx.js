@@ -501,7 +501,7 @@ async function fetchIframeHtml(iframeAbs, detailUrl, directOnly) {
   try {
     const r = await req.get(iframeAbs, {
       headers: { 'User-Agent': UA, 'Referer': detailUrl, 'Accept': 'text/html,application/xhtml+xml,*/*;q=0.8' },
-      timeout: 30000,
+      timeout: 8000,
     });
     const t = typeof r.data === 'string' ? r.data : '';
     if (t && t.includes('data-config')) return { html: t, via: 'direct' };
@@ -513,7 +513,7 @@ async function fetchIframeHtml(iframeAbs, detailUrl, directOnly) {
   try {
     const r2 = await req.get('https://f4-sess-acme-a76e1.vercel.app/api/dfetch?u=' + encodeURIComponent(iframeAbs), {
       headers: { 'User-Agent': UA },
-      timeout: 30000,
+      timeout: 15000,
     });
     const t2 = typeof r2.data === 'string' ? r2.data : '';
     if (t2 && t2.includes('data-config')) return { html: t2, via: 'vercel' };
@@ -547,12 +547,12 @@ async function linesFromEmbed(detailUrl, iframeAbs, directOnly) {
   const got = await fetchIframeHtml(iframeAbs, detailUrl, directOnly);
   const iframeHtml = got.html || '';
   const via = got.via || '';
-  const blob = (iframeHtml.match(/data-config="([^"]+)"/) || [])[1] || '';
+  const blob = (iframeHtml.match(/data-config="([^"]+)"/) || iframeHtml.match(/data-config='([^']+)'/) || [])[1] || '';
   if (blob) {
     const cfg = configDecrypt(blob, iframeAbs);
     if (cfg && cfg.src) {
       try {
-        const sources = JSON.parse(bytesToStr(b64ToBytes(String(cfg.src))));
+        const sources = Array.isArray(cfg.src) ? cfg.src : JSON.parse(bytesToStr(b64ToBytes(String(cfg.src))));
         const lines = [];
         for (const srcItem of sources || []) {
           if (!srcItem || !srcItem.file) continue;
@@ -608,10 +608,16 @@ async function resolveEpOnce(detailUrl, tsId, token, ep, directOnly) {
   // 全 embed 收集 HLS+MP4，按标签分辨率高到低排，play() 再逐条探活选。
   const allHls = [];
   const allMp4 = [];
-  for (let i = 0; i < Math.min(embeds.length, 7); i++) {
-    const iframeAbs = absUrl(embeds[i], HOST);
-    let lines = [];
-    try { lines = await linesFromEmbed(detailUrl, iframeAbs, directOnly); } catch (e) { lines = []; }
+  const embedList = embeds.slice(0, 7);
+  const perEmbed = [];
+  for (let i = 0; i < embedList.length; i += 3) {
+    const batch = embedList.slice(i, i + 3);
+    const got = await Promise.all(batch.map(async (e) => {
+      try { return await linesFromEmbed(detailUrl, absUrl(e, HOST), directOnly); } catch (err) { return []; }
+    }));
+    perEmbed.push(...got);
+  }
+  for (const lines of perEmbed) {
     for (const l of lines || []) {
       if (!l || !l.url || l.name === '站内播放') continue;
       if (l.type === 'hls') { if (!allHls.some((x) => x.url === l.url)) allHls.push(l); }
@@ -958,7 +964,7 @@ async function detail(reqIn) {
     vod_name: name,
     vod_pic: cover,
     vod_remarks: code,
-    vod_content: content,
+    vod_content: (slug && typeof JX_DIAG !== 'undefined' && JX_DIAG.get(slug) ? JX_DIAG.get(slug) + ' ' : '') + content,
     vod_play_from: NAME,
     vod_play_url: eps.join('#'),
   };
@@ -1211,21 +1217,8 @@ async function jxProbeHls(probe, url, referer) {
 const JX_RELAY = 'https://f4-sess-acme-a76e1.vercel.app/api/jxrelay';
 const JX_FETCH = 'https://javxxx-fetch.li768435813.workers.dev'; // javxxx-fetch Worker v6.2（want=mp4）：MP4/HLS 服务端现铸现取
 
-async function crossEmbed(code) {
-  const details = ['https://javct.net/v/' + code, 'https://javct.net/v/' + code + '-rm', 'https://javplayer.org/v/' + code, 'https://pubjav.com/play/' + code];
-  const jobs = [];
-  for (const du of details) for (const line of ['F4','FL','SW','DD','ST']) jobs.push([du,line]);
-  const rs = await Promise.all(jobs.map(async ([du,line]) => {
-    try {
-      const r = await req.get('https://f4-sess-acme-a76e1.vercel.app/api/sess?u=' + encodeURIComponent(du) + '&line=' + line, { headers: { 'User-Agent': UA }, timeout: 8000, responseType: 'text', transformResponse: [(d) => d], validateStatus: () => true });
-      const j = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
-      if (j && j.ok && j.embed) return j.embed;
-    } catch (e) {}
-    return '';
-  }));
-  return rs.find(Boolean) || '';
-}
 
+const JX_DIAG = new Map();
 async function play(reqIn) {
   const body = reqIn?.body || {};
   let id = String(Array.isArray(body.id) ? body.id[0] : body.id || '').trim();
@@ -1233,7 +1226,6 @@ async function play(reqIn) {
   if (!id) return { parse: 0, url: '' };
   const jm = id.match(/^jx:([a-z0-9-]+)@@(\d+)@@(\d+)$/i);
   if (!jm) {
-    // 旧集 id（直链）：照样走本地代理取流
     if (/^https?:\/\//.test(id)) {
       const isM3u8 = /\.m3u8(\?|$)/i.test(id);
       const pu = jxProxyUrl(reqIn, isM3u8 ? 'm3u8' : 'mp4', id, 'https://video.javxxx.me/');
@@ -1245,10 +1237,14 @@ async function play(reqIn) {
   const wantEp = parseInt(jm[2], 10) || 1;
   const wantIdx = parseInt(jm[3], 10) || 0;
   const detailUrl = HOST + '/video/' + slug + '/';
+  const relayUrl = JX_RELAY + '?slug=' + encodeURIComponent(slug) + '&ep=' + wantEp + '&idx=' + wantIdx;
+  const stages = [];
+  const setDiag = () => { try { JX_DIAG.set(slug, '[JX ' + stages.join(' ') + ']'); } catch (e) {} };
   const subsP = (async () => {
     try { return subExtractCode(slug.toUpperCase()) ? await subSearchAll('jx:' + slug) : []; } catch (e) { return []; }
   })();
   const attach = async (result) => {
+    setDiag();
     const subs = await Promise.race([subsP, new Promise((r) => setTimeout(() => r([]), 2000))]);
     if (subs && subs.length) result.subs = subs;
     return result;
@@ -1259,147 +1255,127 @@ async function play(reqIn) {
     const pu = jxProxyUrl(reqIn, isM3u8 ? 'm3u8' : 'mp4', u, refFor(u));
     return pu ? { parse: 0, url: pu, header: { 'User-Agent': UA } } : null;
   };
-  // 2026-12-06 再修：中转先行——手机侧现解（直连 POST/嵌页/探活）多腿被墙或
-  // 拖超时，App 常在中转地址返回前已超时（mmkz-168/gvh-456 仍播不了）。
-  // jxrelay 同出口铸造+取流已整链验通（master→变体→分片→密钥，MP4 Range 亦通），
-  // 故先花 ≤10 秒验中转 master/片头：通则直接回中转，不通才走旧本地路。
-  try {
-    const relayUrl = JX_RELAY + '?slug=' + encodeURIComponent(slug) + '&ep=' + wantEp + '&idx=' + wantIdx;
-    const rp = await req.get(relayUrl, { headers: { 'User-Agent': UA, 'Range': 'bytes=0-1023' }, timeout: 10000, responseType: 'arraybuffer', validateStatus: () => true, maxRedirects: 3 });
-    const rbuf = rp && rp.data ? Buffer.from(rp.data) : null;
-    const rtxt = rbuf ? rbuf.toString('utf8') : '';
-    const rct = String((rp.headers && (rp.headers['content-type'] || rp.headers['Content-Type'])) || '');
-    const relayOk = rp && rp.status >= 200 && rp.status < 300 && rbuf && rbuf.length > 0 && (rtxt.includes('#EXTM3U') || /video\/mp4|video\/mp2t|application\/octet-stream/i.test(rct));
-    if (relayOk) return attach({ parse: 0, url: relayUrl, header: { 'User-Agent': UA } });
-  } catch (e) {}
-  // 2026-12-29 彻查：vdcdn HLS master 对中转出口 403，但地址本身是站内真线路；
-  // 中转探活不过时取中转铸的直链，交手机本地代理带 Referer 播（手机出口可能通）。
-  try {
-    const dr = await req.get(JX_RELAY + '?slug=' + encodeURIComponent(slug) + '&idx=' + wantIdx + '&debug=1', { headers: { 'User-Agent': UA }, timeout: 15000, responseType: 'text', transformResponse: [(d) => d], validateStatus: () => true });
-    const dj = typeof dr.data === 'string' ? JSON.parse(dr.data) : dr.data;
-    if (dj && dj.iframeAbs) { const server = reqIn && reqIn.server; if (server && typeof server.messageToDart === 'function') { const sn = await server.messageToDart({ action: 'sniff', opt: { url: dj.iframeAbs, timeout: 15000, rule: '(\\.m3u8|\\.mp4)' } }); if (sn && sn.url) { const pr = toProxy(sn.url); if (pr) return attach(pr); return attach({ parse: 0, url: sn.url, header: { 'User-Agent': UA, Referer: 'https://video.javxxx.me/' } }); } } }
-    if (dj && dj.url) { const pr = toProxy(dj.url); if (pr) return attach(pr); return attach({ parse: 0, url: dj.url, header: { 'User-Agent': UA, Referer: refFor(dj.url) } }); }
-  } catch (e) {}
-  // 详情页 HTML 只 GET、不 POST（令牌不消耗），拿 live/tid 备用。
-  // 2026-12-05 根因：详情时 POST 消耗令牌 + play() 再调 Worker 撞 60 秒限流。
-  // ① 恢复旧路（2026-12-04 前 MP4 线真机可播）：手机本机现铸现解，
-  //    地址绑手机出口，走本地代理播放；Worker 现铸的地址绑 Worker 出口，手机播不了。
+  // Deep probe: HLS master -> variant -> first segment (jxProbeHls);
+  // MP4 head must look like a real file. A 200 master alone is not playable.
+  const probeLine = async (url, type) => {
+    try {
+      if (type === 'hls' || /\.m3u8(\?|$)/i.test(url)) {
+        const probe = await jxFetchBytes(url, refFor(url), '', 8000, 1);
+        if (!probe || !probe.buf.length) return null;
+        return (await jxProbeHls(probe, url, refFor(url))) ? probe : null;
+      }
+      const probe = await jxFetchBytes(url, refFor(url), 'bytes=0-1023', 8000, 1);
+      if (!probe || probe.buf.length < 100) return null;
+      const head = probe.buf.toString('latin1');
+      return (head.includes('ftyp') || head.includes('moov') || probe.status === 206) ? probe : null;
+    } catch (e) { return null; }
+  };
+
+  // 2026-12-31 root cause: relay-first probing minted the token on the relay
+  // egress (vdcdn master 403s there, and the debug direct URL is bound to
+  // that egress so the phone proxy 403s too), then returned that dead URL
+  // unprobed -- the phone-local mint, the only in-site leg bound to the
+  // phone egress, never ran. Order now: phone-local direct mint first,
+  // deep-probed; relay / worker / sniff only after it, each probed;
+  // no unprobed dead URL ever short-circuits a later leg.
+  let live = '';
+  let tid = '';
   try {
     const html = await getText(detailUrl, HOST + '/');
-    const $d = cheerio.load(html || '');
-    const tid = $d('#player-wrapper').attr('data-ts-id') || '';
-    const live = $d('#player-wrapper').attr('data-ts-live') || '';
+    const lt = jxLiveTid(html);
+    live = lt.live; tid = lt.tid;
     if (tid && live) {
       const token = fme(tid, live, true);
       if (token) {
-        const lines = await resolveEp(detailUrl, tid, token, wantEp, false);
+        jxLastMintVia = '';
+        const lines = await resolveEpOnce(detailUrl, tid, token, wantEp, true);
         const real = (lines || []).filter((l) => l && l.url && l.name !== '站内播放');
-        // 逐条探活：高清优先，死链跳过（探播单/文件头 1KB）
-        // maxstream 播单几百KB且分片链长，真机播不了：排到最后，优先其他 HLS/MP4
+        stages.push('mint:' + (jxLastMintVia || 'none') + ' lines:' + real.length);
         const bad = (l) => /maxstream/i.test(l.url || '');
         const ordered = (wantIdx === 1
           ? real.filter((l) => l.type === 'mp4').concat(real.filter((l) => l.type !== 'mp4'))
           : real.filter((l) => l.type === 'hls' && !bad(l)).concat(real.filter((l) => l.type === 'mp4'), real.filter((l) => l.type === 'hls' && bad(l))));
-        let pick = null;
-        let pickProbed = false;
         for (const cand of ordered.slice(0, 6)) {
-          try {
-            const probe = await jxFetchBytes(cand.url, refFor(cand.url), 'bytes=0-8191', 8000, 1);
-            if (probe && probe.buf && probe.buf.length) {
-              // HLS 还要探首个分片：播单通、分片 403 是 maxstream 类死链
-              if (cand.type === 'hls') {
-                const txt = probe.buf.toString('utf8');
-                const segLine = txt.split(/\r?\n/).find((x) => x.trim() && !x.trim().startsWith('#'));
-                if (segLine && !txt.includes('#EXT-X-STREAM-INF')) {
-                  const segUrl = jxResolveKeepQuery(segLine.trim(), cand.url);
-                  const sp = await jxFetchBytes(segUrl, refFor(cand.url), 'bytes=0-1023', 8000, 1);
-                  if (!sp || !sp.buf || !sp.buf.length) continue;
-                }
-              }
-              pick = cand; pickProbed = true; break;
-            }
-          } catch (e) {}
-        }
-        if (!pick) pick = ordered[0];
-        // 分辨率选择：master 播单按 RESOLUTION 选档（1080/720/480）
-        if (pick && pick.type === 'hls' && wantIdx >= 360) {
-          try {
-            const pl = await jxFetchBytes(pick.url, refFor(pick.url), null, 10000, 1);
-            const txt = pl && pl.buf ? pl.buf.toString('utf8') : '';
+          const probe = await probeLine(cand.url, cand.type);
+          if (!probe) continue;
+          let pick = cand;
+          // Resolution choice from the real master, variant deep-probed too.
+          if (cand.type === 'hls' && wantIdx >= 360) {
+            const txt = probe.buf.toString('utf8');
             if (txt.includes('#EXT-X-STREAM-INF')) {
               const vars = [];
-              const lines2 = txt.split(/\r?\n/);
-              for (let i = 0; i < lines2.length; i++) {
-                const rm = lines2[i].match(/RESOLUTION=(\d+)x(\d+)/);
-                if (lines2[i].includes('#EXT-X-STREAM-INF') && lines2[i + 1] && !lines2[i + 1].startsWith('#')) {
-                  vars.push({ h: rm ? parseInt(rm[2], 10) : 0, u: jxResolveKeepQuery(lines2[i + 1].trim(), pick.url) });
+              const ls = txt.split(/\r?\n/);
+              for (let i = 0; i < ls.length; i++) {
+                const rm = ls[i].match(/RESOLUTION=(\d+)x(\d+)/);
+                if (ls[i].includes('#EXT-X-STREAM-INF') && ls[i + 1] && !ls[i + 1].startsWith('#')) {
+                  vars.push({ h: rm ? parseInt(rm[2], 10) : 0, u: jxResolveKeepQuery(ls[i + 1].trim(), probe.finalUrl || cand.url) });
                 }
               }
               vars.sort((a, b) => b.h - a.h);
               const chosen = vars.find((v) => v.h <= wantIdx) || vars[vars.length - 1];
-              if (chosen) pick = { name: chosen.h + 'p', url: chosen.u, type: 'hls' };
+              if (chosen && chosen.u !== cand.url && await probeLine(chosen.u, 'hls')) {
+                pick = { name: chosen.h + 'p', url: chosen.u, type: 'hls' };
+              }
             }
-          } catch (e) {}
-        }
-        if (pick) {
-          // 2026-12-06：maxstream 线与探活全败的候选走中转——本地探活只验播单头几 KB，
-          // master 播单验不到变体/分片；分片在手机出口 403（token 查询串已保留仍 403），
-          // 本地代理播不了。jxrelay 同出口铸造+取流，master→变体→分片→密钥整链已验通
-          // （mmkz-168；gvh-456 的 MP4 Range 分片也已验通 206）。
-          const isMaxHls = pick.type === 'hls' && /maxstream/i.test(pick.url || '');
-          if (isMaxHls || !pickProbed) {
-            return attach({
-              parse: 0,
-              url: JX_RELAY + '?slug=' + encodeURIComponent(slug) + '&ep=' + wantEp + '&idx=' + wantIdx,
-              header: { 'User-Agent': UA },
-            });
           }
+          stages.push('local:ok');
           const r = toProxy(pick.url);
           if (r) return attach(r);
           return attach({ parse: 0, url: pick.url, header: { 'User-Agent': UA, 'Referer': refFor(pick.url) } });
         }
-      }
-    }
-  } catch (e) {}
-  // ② Worker /resolve 兜底
+        stages.push('local:dead');
+      } else stages.push('mint:notoken');
+    } else stages.push('mint:nolive');
+  } catch (e) { stages.push('local:err'); }
+
+  // Relay: same-egress mint+fetch, deep-probed (master -> variant -> seg line).
   try {
-    const wu = await jxWorkerUrl(detailUrl, wantIdx === 1 ? 'mp4' : '', '', '');
-    if (wu) return attach({ parse: 0, url: wu, header: { 'User-Agent': UA } });
-  } catch (e) {}
-  return attach({ parse: 0, url: JX_FETCH + '/play?u=' + encodeURIComponent(detailUrl), header: { 'User-Agent': UA } });
-  // ② 直连现解（Worker 失败才试：直连 POST 一旦成功就消耗令牌，嵌页再失败则 Worker 路被 60 秒限流堵死——2026-12-05 真机全灭根因）（directOnly：POST 与嵌页都只试直连，不走 Vercel）。
-  //    直连通即手机绑定，走本地代理最快；直连不通则令牌没被消耗，留给 Worker。
-  if (live && tid) {
-    try {
-      const token = fme(tid, live, true);
-      if (token) {
-        jxLastMintVia = '';
-        const lines = await resolveEp(detailUrl, tid, token, wantEp, true);
-        const real = (lines || []).filter((l) => l && l.url && l.name !== '站内播放' && (l.type === 'hls' || l.type === 'mp4'));
-        const ln = real[wantIdx] || real[0];
-        if (ln && ln.via === 'direct' && jxLastMintVia === 'direct') {
-          const r = toProxy(ln.url);
-          if (r) return attach(r);
-        }
+    const rp = await req.get(relayUrl, { headers: { 'User-Agent': UA, 'Range': 'bytes=0-1023' }, timeout: 10000, responseType: 'arraybuffer', validateStatus: () => true, maxRedirects: 3 });
+    const rbuf = rp && rp.data ? Buffer.from(rp.data) : null;
+    const rtxt = rbuf ? rbuf.toString('utf8') : '';
+    const rct = String((rp.headers && (rp.headers['content-type'] || rp.headers['Content-Type'])) || '');
+    if (rp && rp.status >= 200 && rp.status < 300 && rtxt.includes('#EXTM3U')) {
+      const varLine = rtxt.split(/\r?\n/).map((s) => s.trim()).find((s) => s && !s.startsWith('#'));
+      let ok = !rtxt.includes('#EXT-X-STREAM-INF');
+      if (varLine && !ok) {
+        const vp = await jxFetchBytes(varLine, '', '', 8000, 1);
+        const vtxt = vp && vp.buf ? vp.buf.toString('utf8') : '';
+        ok = vtxt.includes('#EXTM3U') && vtxt.split(/\r?\n/).some((s) => s.trim() && !s.trim().startsWith('#'));
       }
-    } catch (e) { /* 落 Worker */ }
-  }
-  // ③ 兜底：完整解析（含 Vercel 回落）+ 本地代理；再不行走 Vercel relay
+      if (ok) { stages.push('relay:ok'); return attach({ parse: 0, url: relayUrl, header: { 'User-Agent': UA } }); }
+      stages.push('relay:deadvar');
+    } else if (rp && rp.status >= 200 && rp.status < 300 && rbuf && rbuf.length > 100 && /video\/mp4|video\/mp2t|application\/octet-stream/i.test(rct)) {
+      stages.push('relay:ok');
+      return attach({ parse: 0, url: relayUrl, header: { 'User-Agent': UA } });
+    } else stages.push('relay:' + ((rp && rp.status) || 0));
+  } catch (e) { stages.push('relay:err'); }
+
+  // Worker resolve2 with the live/tid already in hand (was discarded before).
   try {
-    const resolved = html ? await jxResolveCached(detailUrl, html, true) : null;
-    const lines = (resolved && resolved.lines) || [];
-    const ln = lines.find((l) => (l.ep || 1) === wantEp && (l.idx || 0) === wantIdx) || lines[wantIdx] || lines[0];
-    if (ln && ln.url && ln.name !== '站内播放') {
-      const r = toProxy(ln.url);
-      if (r) return attach(r);
-    }
-  } catch (e) { /* 落 relay */ }
-  // 中转兜底：Vercel 单次调用内铸造+取流
-  return attach({
-    parse: 0,
-    url: JX_RELAY + '?slug=' + encodeURIComponent(slug) + '&ep=' + wantEp + '&idx=' + wantIdx,
-    header: { 'User-Agent': UA },
-  });
+    const wu = await jxWorkerUrl(detailUrl, wantIdx === 1 ? 'mp4' : '', live, tid);
+    if (wu) { stages.push('worker:ok'); return attach({ parse: 0, url: wu, header: { 'User-Agent': UA } }); }
+    stages.push('worker:no');
+  } catch (e) { stages.push('worker:err'); }
+
+  // Phone sniff of the in-site embed page, last; result deep-probed.
+  try {
+    const dr = await req.get(JX_RELAY + '?slug=' + encodeURIComponent(slug) + '&idx=' + wantIdx + '&debug=1', { headers: { 'User-Agent': UA }, timeout: 15000, responseType: 'text', transformResponse: [(d) => d], validateStatus: () => true });
+    const dj = typeof dr.data === 'string' ? JSON.parse(dr.data) : dr.data;
+    const server = reqIn && reqIn.server;
+    if (dj && dj.iframeAbs && server && typeof server.messageToDart === 'function') {
+      const sn = await server.messageToDart({ action: 'sniff', opt: { url: dj.iframeAbs, timeout: 12000, rule: '(\\.m3u8|\\.mp4)' } });
+      if (sn && sn.url && await probeLine(sn.url, /\.m3u8(\?|$)/i.test(sn.url) ? 'hls' : 'mp4')) {
+        stages.push('sniff:ok');
+        const pr = toProxy(sn.url);
+        if (pr) return attach(pr);
+        return attach({ parse: 0, url: sn.url, header: { 'User-Agent': UA, Referer: 'https://video.javxxx.me/' } });
+      }
+      stages.push('sniff:' + (sn && sn.url ? 'dead' : 'none'));
+    } else stages.push('sniff:noembed');
+  } catch (e) { stages.push('sniff:err'); }
+
+  stages.push('fallback:relay');
+  return attach({ parse: 0, url: relayUrl, header: { 'User-Agent': UA } });
 }
 
 async function search(reqIn) {
