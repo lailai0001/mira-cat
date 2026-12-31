@@ -23,6 +23,7 @@
 // 取番号，绝不从播放地址域名里抠番号；绝不调 playFinish（芯里未定义）。
 import req from '../../util/req.js';
 let NJ_DIAG='NJ0';
+let NJ_FRAME_STAGE='';
 
 const KEY = 'py_njav';
 const NAME = 'NJAV';
@@ -370,7 +371,7 @@ async function mint(slug) {
   if (!jmM) return null;
   let play = await getHtmlManual(HOST + jmM[1], HOST + '/vv/' + slug);
   if (!play) play = await getHtml(HOST + jmM[1], HOST + '/vv/' + slug);
-  const mRe = () => /"m3u8"\s*:\s*"([^"]+)"/.exec(play) || /file\s*:\s*"([^"]+\.m3u8[^"]*)"/.exec(play) || /(https?:\\?\/\\?\/[^\s"']+\.m3u8[^\s"']*)/.exec(play);
+  const mRe = () => extractM3u8(play);
   let mM = mRe();
   if (!mM) {
     play = await getHtmlManual(HOST + jmM[1], HOST + '/vv/' + slug);
@@ -381,7 +382,7 @@ async function mint(slug) {
   // 包装页里没有 m3u8，必须跟进 iframe 帧页再抽。未登录浏览器实测可播，
   // 帧页从手机出口直取即可，不需要账号。
   for (let hop = 0; hop < 3 && !mM; hop++) {
-    const im = /<iframe[^>]+src=["']([^"']+)["']/i.exec(play || '');
+    const im = /<iframe[^>]+(?:data-src|data-lazy-src|src)=["']([^"']+)["']/i.exec(play || '');
     if (!im) break;
     let frameUrl = unescapeCfg(im[1]);
     if (frameUrl.startsWith('//')) frameUrl = 'https:' + frameUrl;
@@ -557,7 +558,7 @@ async function detail(reqIn) {
     }
   } catch (e) {}
   if (!eps.length) { try { const ur = await req.get('https://site-fetch.li768435813.workers.dev/njav?slug=' + encodeURIComponent(slug), { headers: { 'User-Agent': UA }, timeout: 12000, validateStatus: () => true }); const uj = typeof ur.data === 'string' ? JSON.parse(ur.data) : ur.data; if (uj && uj.ok) { let st = uj.streams || []; if (!st.length && uj.frame) st = await streamsFromFrame(uj.frame, uj.cookie); for (const e of st) eps.push(e.label.toUpperCase() + '$njav:' + slug + '@@' + e.label.toUpperCase()); } } catch (e) {} }
-  if (!eps.length) { eps.push('1080P$njav:' + slug + '@@1080P'); eps.push('720P$njav:' + slug + '@@720P'); }
+  if (!eps.length) { eps.push('正片$njav:' + slug + '@@BEST'); }
   // 字幕：片名带番号才接（subExtractCode 能抠出号才登记＋预热），不带不接。
   if (subExtractCode(title)) {
     for (const e of eps) {
@@ -572,28 +573,13 @@ async function detail(reqIn) {
       vod_id: 'njav:' + slug,
       vod_name: '[' + NJ_DIAG + ' eps:' + eps.length + '] ' + title,
       vod_pic: cover,
-      vod_content: '[' + NJ_DIAG + ' eps:' + eps.length + '] ' + content,
+      vod_content: '[' + NJ_DIAG + (NJ_FRAME_STAGE ? ' fs:' + NJ_FRAME_STAGE : '') + ' eps:' + eps.length + '] ' + content,
       vod_play_from: NAME,
       vod_play_url: eps.join('#'),
     }],
   };
 }
 
-
-async function crossEmbed(code) {
-  const details = ['https://javct.net/v/' + code, 'https://javct.net/v/' + code + '-rm', 'https://javplayer.org/v/' + code, 'https://pubjav.com/play/' + code];
-  const jobs = [];
-  for (const du of details) for (const line of ['F4','FL','SW','DD','ST']) jobs.push([du,line]);
-  const rs = await Promise.all(jobs.map(async ([du,line]) => {
-    try {
-      const r = await req.get('https://f4-sess-acme-a76e1.vercel.app/api/sess?u=' + encodeURIComponent(du) + '&line=' + line, { headers: { 'User-Agent': UA }, timeout: 8000, responseType: 'text', transformResponse: [(d) => d], validateStatus: () => true });
-      const j = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
-      if (j && j.ok && j.embed) return j.embed;
-    } catch (e) {}
-    return '';
-  }));
-  return rs.find(Boolean) || '';
-}
 
 async function play(reqIn) {
   const body = (reqIn && reqIn.body) || {};
@@ -611,15 +597,18 @@ async function play(reqIn) {
   const want = (m[2] || 'BEST').toUpperCase();
   const durl = EN + '/xvideos/' + slug;
   // 铸造失败先重试一次（清缓存重铸），仍失败回 parse:1 嗅探详情页。
+  let frameFallback = '';
   try {
     const ur = await req.get('https://site-fetch.li768435813.workers.dev/njav?slug=' + encodeURIComponent(slug), { headers: { 'User-Agent': UA }, timeout: 12000, validateStatus: () => true });
     const uj = typeof ur.data === 'string' ? JSON.parse(ur.data) : ur.data;
     if (uj && uj.ok) {
+      frameFallback = uj.frame || '';
       let st = uj.streams || [];
       if (!st.length && uj.frame) st = await streamsFromFrame(uj.frame, uj.cookie);
       if (!st.length && uj.frame) { const server = reqIn && reqIn.server; if (server && typeof server.messageToDart === 'function') { const sn = await server.messageToDart({ action: 'sniff', opt: { url: uj.frame, timeout: 12000, rule: '(\.m3u8|helvid\.com/m/)' } }); if (sn && sn.url) { const st2 = await streamsFromFrame(sn.url); const hit2 = st2.find((e) => e.label.toUpperCase() === want) || st2[0]; const pu = proxyM3u8Url(reqIn, hit2 ? hit2.url : sn.url, ''); return { parse: 0, url: pu || (hit2 ? hit2.url : sn.url), header: PLAY_HEADERS }; } } }
       if (st.length) { const hit = st.find((e) => e.label.toUpperCase() === want) || st[0]; const pu = proxyM3u8Url(reqIn, hit.url, ''); return { parse: 0, url: pu || hit.url, header: PLAY_HEADERS }; }
-      if (uj.frame) return { parse: 1, jx: 0, url: uj.frame, header: { 'User-Agent': UA, 'Referer': 'https://www.njav.com/' } };
+      // 帧页有但出不了流时不许在这里堵死：继续走手机直铸 mint + 中转，
+      // 全灭才回帧页嗅探（旧版直接 return parse:1，直铸路根本跑不到）。
     }
   } catch (e) {}
   let resolved = null;
@@ -632,6 +621,7 @@ async function play(reqIn) {
     resolved = null;
   }
   if (!resolved || (!resolved.tiers.length && !resolved.alt)) {
+    if (frameFallback) return { parse: 1, jx: 0, url: frameFallback, header: { 'User-Agent': UA, 'Referer': 'https://www.njav.com/' } };
     return { parse: 1, url: durl };
   }
   let url = '';
@@ -646,6 +636,7 @@ async function play(reqIn) {
     url = hit ? hit.url : (resolved.tiers.length ? resolved.tiers[0].url : resolved.alt);
   }
   if (!url) return { parse: 1, url: durl };
+  url = proxyM3u8Url(reqIn, url, '') || url;
   // 字幕：只在 detail 登记过（即片名带番号）的地址上查；无登记不带 subs 键。
   const subs = subNameCache.has(id) ? await subSearchAll(id).catch(() => []) : [];
   const playHdrs = PLAY_HEADERS;
@@ -1012,66 +1003,88 @@ export default function spider() {
     },
   };
 }
-// 跨源 MissAV（参考已修好源）：按番号取 missav.fans 详情 packed 解档位，走 Vercel/Worker 中转
-async function crossMissAV(code) {
+function codeOf(s) { const m = String(s || '').toLowerCase().match(/([a-z]{2,})-?(\d{3,})/); return m ? m[1] + '-' + m[2] : ''; }
+// 从页面文本抠 m3u8：PLAYER_CONFIG/file/src/sources、单双引号、转义斜杠都认。
+function extractM3u8(text) {
+  const t2 = String(text || '');
+  const pats = [
+    /"m3u8"\s*:\s*"([^"]+)"/,
+    /'m3u8'\s*:\s*'([^']+)'/,
+    /\bfile\s*:\s*"([^"]+\.m3u8[^"]*)"/,
+    /\bfile\s*:\s*'([^']+\.m3u8[^']*)'/,
+    /\bsrc\s*:\s*"([^"]+\.m3u8[^"]*)"/,
+    /\bsrc\s*:\s*'([^']+\.m3u8[^']*)'/,
+    /(https?:\\?\/\\?\/[^\s"'<>]+\.m3u8[^\s"'<>]*)/,
+  ];
+  for (const re of pats) { const m = re.exec(t2); if (m && m[1]) return [m[0], m[1]]; }
+  return null;
+}
+// eval packer 解包（帧页把播放地址藏打包脚本时用），解不出回空串。
+function unpackEval(html) {
   try {
-    code = String(code || '').toLowerCase();
-    if (!/^[a-z]{2,}-?\d/.test(code)) return [];
-    let html = '';
-    for (const u of ['https://missav.fans/cn/' + code, 'https://missav-fetch.li768435813.workers.dev/?u=' + encodeURIComponent('https://missav.fans/cn/' + code)]) {
-      try { const r = await req.get(u, { headers: { 'User-Agent': UA }, timeout: 20000, responseType: 'text', transformResponse: [(d) => d], validateStatus: () => true }); const t = String(r.data || ''); if (t.length > 5000 && t.indexOf('Just a moment') < 0) { html = t; break; } } catch (e) {}
-    }
-    if (!html) return [];
-    const m = html.match(/eval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*d\s*\)[\s\S]+?\}\s*\(\s*'([\s\S]+?)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'([\s\S]+?)'[\s\S]+?\)/);
-    if (!m) return [];
+    const m = String(html || '').match(/eval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*d\s*\)[\s\S]+?\}\s*\(\s*'([\s\S]+?)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'([\s\S]+?)'[\s\S]+?\)/);
+    if (!m) return '';
     let p = m[1]; const a = parseInt(m[2], 10), c = parseInt(m[3], 10), k = m[4].split('|');
     const enc = (n) => (n < a ? '' : enc(Math.floor(n / a))) + ((n = n % a) > 35 ? String.fromCharCode(n + 29) : n.toString(36));
     for (let i = c - 1; i >= 0; i--) { const key = enc(i); if (k[i]) p = p.split(new RegExp('\\b' + key + '\\b', 'g')).join(k[i]); }
-    const urls = p.match(/https?:\/\/[^\s'"<>]+\.m3u8/g) || [];
-    const sizeMap = { '1920x1080': '1080p', '1280x720': '720p', '842x480': '480p', '640x360': '360p' };
-    const seen = {}, out = [];
-    for (const u of urls) {
-      const mm = u.match(/\/(1080p|720p|480p|360p|1920x1080|1280x720|842x480|640x360)\/video\.m3u8$/);
-      if (!mm) continue;
-      const res = sizeMap[mm[1]] || mm[1];
-      if (seen[res]) continue; seen[res] = true;
-      let pu = u;
-      if (/c\.surrit\.com/.test(u)) pu = 'https://missav-cover-vercel-acme-a76e1.vercel.app/api/m3u8?u=' + encodeURIComponent(u) + '&r=' + encodeURIComponent('https://missav.live/');
-      else if (/c-surrit\.mrstcdn\.store/.test(u)) pu = 'https://missav-cover-vercel-acme-a76e1.vercel.app/api/m3u8?u=' + encodeURIComponent(u) + '&r=' + encodeURIComponent('https://missav.fans/');
-      else pu = 'https://missav-hls.li768435813.workers.dev/m3u8?u=' + encodeURIComponent(u);
-      out.push({ label: res.toUpperCase(), url: pu });
-    }
-    const order = { '1080P': 0, '720P': 1, '480P': 2, '360P': 3 };
-    out.sort((x, y) => (order[x.label] || 9) - (order[y.label] || 9));
-    return out.filter((e) => e.label === '1080P' || e.label === '720P').length ? out.filter((e) => e.label === '1080P' || e.label === '720P') : out;
-  } catch (e) { return []; }
+    return p;
+  } catch (e) { return ''; }
 }
-function codeOf(s) { const m = String(s || '').toLowerCase().match(/([a-z]{2,})-?(\d{3,})/); return m ? m[1] + '-' + m[2] : ''; }
 async function streamsFromFrame(frameUrl, cookie) {
-  const hostVariants = [frameUrl, frameUrl.replace(/\.playfree\.(sbs|cyou)\//, '.playrandom.click/'), frameUrl.replace(/\.playrandom\.click\//, '.playfree.sbs/')];
-  const all = await Promise.all(hostVariants.map((fv) => streamsFromFrameOne(fv, cookie).catch(() => [])));
+  const variants = [...new Set([frameUrl,
+    frameUrl.replace(/\.playfree\.(sbs|cyou)\//, '.playrandom.click/'),
+    frameUrl.replace(/\.playrandom\.click\//, '.playfree.sbs/'),
+    frameUrl.replace(/\.playfree\.cyou\//, '.playfree.sbs/')])];
+  const all = await Promise.all(variants.map((fv) => streamsFromFrameOne(fv, cookie).catch(() => [])));
   for (const st of all) if (st.length) return st;
   return [];
 }
 async function streamsFromFrameOne(frameUrl, cookie) {
   try {
-    const r = await req.get(frameUrl, { headers: Object.assign({ 'User-Agent': UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'en-US,en;q=0.9', 'Referer': 'https://upload18.org/' }, cookie ? { Cookie: cookie } : {}), timeout: 8000, responseType: 'text', transformResponse: [(d) => d], validateStatus: () => true });
-    const html = String(r.data || '');
-    const m = html.match(/"m3u8"\s*:\s*"([^"]+)"/) || html.match(/(https?:\\?\/\\?\/[^\s"'<>]+\.m3u8[^\s"'<>]*)/);
-    if (!m) return [];
-    const master = m[1].replace(/\\\//g, '/').replace(/&amp;/g, '&').replace(/\\u0026/g, '&');
-    const mr = await req.get(master, { headers: { 'User-Agent': UA, 'Referer': 'https://upload18.org/' }, timeout: 20000, responseType: 'text', transformResponse: [(d) => d], validateStatus: () => true });
-    const mt = String(mr.data || '');
-    const out = []; const lines = mt.split('\n');
-    for (let i = 0; i < lines.length; i++) {
-      if (lines[i].indexOf('#EXT-X-STREAM-INF') !== 0) continue;
-      const rm = lines[i].match(/RESOLUTION=(\d+)x(\d+)/); const nm = lines[i].match(/NAME="([^"]+)"/);
-      let u = ''; for (let j = i + 1; j < lines.length; j++) { const t2 = lines[j].trim(); if (t2 && t2.charAt(0) !== '#') { u = t2; break; } }
-      if (!u) continue; try { u = new URL(u, master).toString(); } catch (e) {}
-      out.push({ label: nm ? nm[1].toUpperCase() : (rm ? rm[2] + 'P' : '正片'), url: u });
+    // 嗅探直接回 m3u8 时：取播单解析变体，不当页面抠。
+    if (/\.m3u8($|\?)/i.test(frameUrl)) {
+      const mt = await getMaster(frameUrl, '');
+      const tiers = parseMaster(mt, frameUrl);
+      if (tiers.length) { NJ_FRAME_STAGE = 'master' + tiers.length; return tiers.map((v) => ({ label: v.label.toUpperCase(), url: v.url })); }
+      NJ_FRAME_STAGE = mt && mt.indexOf('#EXTM3U') >= 0 ? 'single' : 'masterdead';
+      return [{ label: '正片', url: frameUrl }];
     }
-    return out.length ? out : [{ label: '正片', url: master }];
-  } catch (e) { return []; }
+    let cur = frameUrl, referer = 'https://upload18.org/';
+    const seen = new Set();
+    for (let hop = 0; hop < 3; hop++) {
+      if (!cur || seen.has(cur)) break;
+      seen.add(cur);
+      let html = '';
+      for (const ref of [referer, 'https://www.njav.com/']) {
+        try {
+          const r = await req.get(cur, { headers: Object.assign({ 'User-Agent': UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'en-US,en;q=0.9', 'Referer': ref }, cookie ? { Cookie: cookie } : {}), timeout: 8000, responseType: 'text', transformResponse: [(d) => d], validateStatus: () => true });
+          const body = String((r && r.data) || '');
+          if (r && r.status === 200 && body.length > 200 && body.indexOf('Just a moment') < 0) { html = body; break; }
+          if (!html && body) html = body;
+        } catch (e) {}
+      }
+      if (!html) { NJ_FRAME_STAGE = 'nohtml'; return []; }
+      if (html.indexOf('Just a moment') >= 0 || html.indexOf('Attention Required') >= 0) { NJ_FRAME_STAGE = 'cf' + html.length; return []; }
+      let m = extractM3u8(html);
+      if (!m) { const un = unpackEval(html); if (un) m = extractM3u8(un); }
+      if (m) {
+        const master = m[1].replace(/\\\//g, '/').replace(/&amp;/g, '&').replace(/\\u0026/g, '&');
+        const mt = await getMaster(master, cur);
+        const tiers = parseMaster(mt, master);
+        NJ_FRAME_STAGE = tiers.length ? 'tiers' + tiers.length : (mt && mt.indexOf('#EXTM3U') >= 0 ? 'single' : 'masterdead');
+        return tiers.length ? tiers.map((v) => ({ label: v.label.toUpperCase(), url: v.url })) : [{ label: '正片', url: master }];
+      }
+      // 没抠到流：跟进嵌套 iframe（data-src/单引号/协议相对都认）再抠。
+      const im = /<iframe[^>]+(?:data-src|data-lazy-src|src)=["']([^"']+)["']/i.exec(html);
+      if (!im) { NJ_FRAME_STAGE = 'nom3u8/' + html.length; return []; }
+      let next = unescapeCfg(im[1]);
+      if (next.startsWith('//')) next = 'https:' + next;
+      else if (next.startsWith('/')) { try { next = new URL(next, cur).toString(); } catch (e) { NJ_FRAME_STAGE = 'badiframe'; return []; } }
+      referer = cur; cur = next;
+    }
+    NJ_FRAME_STAGE = 'hopout';
+    return [];
+  } catch (e) { NJ_FRAME_STAGE = 'err'; return []; }
 }
 function b64url(s) {
   try {
